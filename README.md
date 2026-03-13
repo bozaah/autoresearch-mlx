@@ -59,9 +59,9 @@ Current v1 assumptions and checks:
 
 Current baseline from this repo state:
 
-- `val_rmse = 2.172623`
-- `val_r2 = -3.951839`
-- description: baseline tabular MLP on base parquet features
+- `val_rmse = 0.933462`
+- `val_r2 = 0.085906`
+- description: simplified linear MSE regressor with stronger regularization
 
 `train.py` prints a final summary like:
 

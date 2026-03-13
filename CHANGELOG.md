@@ -11,3 +11,4 @@
 - Rewrote `train.py` to train a fixed-budget MLX tabular MLP and report `val_rmse` and `val_r2`.
 - Rewrote `README.md`, `program.md`, `results.tsv`, and `AGENTS.md` to reflect the yield-prediction experiment contract.
 - Recorded the first verified regression baseline in `results.tsv` with `val_rmse=2.172623` and `val_r2=-3.951839`.
+- Improved the base-feature benchmark to `val_rmse=0.933462` and `val_r2=0.085906` by simplifying the model to a regularized linear regressor.

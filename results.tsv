@@ -1,2 +1,3 @@
 commit	val_rmse	val_r2	status	description
 ba6ebf6	2.172623	-3.951839	keep	baseline tabular MLP on base parquet features
+working	0.933462	0.085906	keep	simplify to linear MSE regressor with stronger regularization

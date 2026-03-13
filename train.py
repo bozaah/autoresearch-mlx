@@ -21,9 +21,10 @@ from prepare import TIME_BUDGET, compute_regression_metrics, inverse_transform_t
 
 SEED = 42
 BATCH_SIZE = 4096
-LEARNING_RATE = 1e-3
-WEIGHT_DECAY = 1e-4
-HIDDEN_DIMS = (128, 64)
+LEARNING_RATE = 3e-4
+WEIGHT_DECAY = 1e-3
+HIDDEN_DIMS = ()
+LOSS_NAME = "mse"
 
 
 class YieldMLP(nn.Module):
@@ -81,6 +82,8 @@ def main() -> None:
         weight_decay=WEIGHT_DECAY,
         bias_correction=True,
     )
+    if LOSS_NAME != "mse":
+        raise ValueError(f"Unsupported LOSS_NAME: {LOSS_NAME}")
     loss_grad_fn = nn.value_and_grad(
         model,
         lambda module, inputs, targets: nn.losses.mse_loss(module(inputs), targets, reduction="mean"),
@@ -166,6 +169,7 @@ def main() -> None:
     print(f"peak_vram_mb:     {peak_vram_mb:.1f}")
     print(f"num_steps:        {step}")
     print(f"num_params:       {num_params}")
+    print(f"loss_name:        {LOSS_NAME}")
     print(f"train_rows:       {metadata['train_rows']}")
     print(f"val_rows:         {metadata['val_rows']}")
     print(f"train_years:      {','.join(str(year) for year in metadata['train_years'])}")
