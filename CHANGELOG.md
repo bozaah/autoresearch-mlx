@@ -16,3 +16,4 @@
 - Added `weather.py` to fetch SILO DataDrill daily weather by snapped grid cell, aggregate monthly summaries, and build an enriched v2 parquet.
 - Generalized `prepare.py` so it can automatically prefer the v2 parquet and use all numeric non-leaky columns as model features.
 - Improved the weather-aware baseline to `val_rmse=0.799926` and `val_r2=0.328729` by reducing the weather pass to a compact three-feature set.
+- Improved the compact weather baseline further to `val_rmse=0.785399` and `val_r2=0.352890` by replacing out-of-season rainfall with October short-crop ETo.

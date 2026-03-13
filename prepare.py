@@ -35,10 +35,10 @@ TARGET_CROP = "WHEAT"
 TRAIN_YEARS = (2020, 2021, 2022, 2023)
 VAL_YEARS = (2024,)
 BASE_FEATURE_COLUMNS = ("year", "pred_prob", "area_ha", "centroid_lon", "centroid_lat")
-COMPACT_V2_WEATHER_COLUMNS = (
+DEFAULT_COMPACT_V2_WEATHER_COLUMNS = (
     "weather_inseason_rain_mm",
-    "weather_outseason_rain_mm",
     "weather_inseason_et_short_crop_sum_mm",
+    "weather_oct_et_short_crop_sum_mm",
 )
 EXCLUDED_FEATURE_COLUMNS = {
     ENTITY_COLUMN,
@@ -63,6 +63,13 @@ REQUIRED_COLUMNS = (
 
 def resolve_default_data_path() -> Path:
     return DATA_V2_PATH if DATA_V2_PATH.exists() else DATA_V1_PATH
+
+
+def resolve_compact_v2_weather_columns() -> tuple[str, ...]:
+    raw = os.environ.get("COMPACT_V2_WEATHER_COLUMNS", "").strip()
+    if not raw:
+        return DEFAULT_COMPACT_V2_WEATHER_COLUMNS
+    return tuple(part.strip() for part in raw.split(",") if part.strip())
 
 
 def _require_source_file(data_path: Path) -> None:
@@ -119,7 +126,8 @@ def _numeric_feature_columns(table) -> tuple[str, ...]:
     column_names = set(table.column_names)
     selected = list(BASE_FEATURE_COLUMNS)
     if "weather_inseason_rain_mm" in column_names:
-        for name in COMPACT_V2_WEATHER_COLUMNS:
+        compact_columns = resolve_compact_v2_weather_columns()
+        for name in compact_columns:
             if name not in column_names:
                 raise ValueError(f"Expected compact v2 weather feature {name!r} to exist in the enriched parquet.")
             selected.append(name)
