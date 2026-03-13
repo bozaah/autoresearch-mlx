@@ -10,6 +10,7 @@ The repository exists to run supervised regression experiments on paddock-year r
 - `README.md`: project overview, setup, public results, and operating context.
 - `program.md`: autonomous experiment protocol and loop semantics.
 - `prepare.py`: deterministic dataset validation, feature preparation, scaling, and artifact generation. Treat as stable unless the prep contract changes.
+- `weather.py`: SILO DataDrill weather fetch, monthly aggregation, and v2 parquet construction. Treat as stable unless the weather contract changes.
 - `train.py`: primary experiment surface. Model architecture, optimizer, and training loop live here.
 - `results.tsv`: tab-separated experiment history.
 - `pyproject.toml`: Python project metadata and dependency boundary.
@@ -38,9 +39,11 @@ When making changes or proposing work:
 
 - Standard setup:
   - `uv sync`
+  - `uv run weather.py all --username your@email.com` when weather enrichment is needed
   - `uv run prepare.py`
   - `uv run train.py`
 - The source dataset is expected at `data/wheat_das_2020_2024.parquet`.
+- The enriched weather dataset, when built, is expected at `data/wheat_das_2020_2024_v2.parquet`.
 - Prepared artifacts are written under `.cache/yield_prediction_v1/`.
 - Training is governed by constants imported from `prepare.py`, including `TIME_BUDGET = 300` by default.
 - `train.py` currently prints a final summary including `val_rmse`, `val_r2`, runtime, memory, steps, and row counts.
@@ -53,6 +56,7 @@ When making changes or proposing work:
 - Keep `results.tsv` tab-separated. Do not switch it to CSV.
 - If the repo is ever nested inside a larger repo, stage only repo-local paths deliberately.
 - Do not use `production` as a feature. It is target leakage for yield prediction.
+- Do not mix raw SILO fetching with covariate derivation inside ad hoc training experiments; keep the weather pipeline reproducible.
 
 ## Verification Standard
 
@@ -75,6 +79,7 @@ Minimum expectation for most code changes:
 ## Failure Modes To Consider
 
 - Missing or stale prepared artifacts under `.cache/yield_prediction_v1/`.
+- Missing or partially built weather cache under `.cache/silo_datadrill_daily/`.
 - Long-running experiments that exceed the intended wall-clock budget because of compile/eval overhead or a training-loop bug.
 - MLX memory pressure on smaller Apple Silicon devices.
 - Regressions that improve the 2024 holdout but do not generalize beyond it.

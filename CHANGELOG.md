@@ -12,3 +12,7 @@
 - Rewrote `README.md`, `program.md`, `results.tsv`, and `AGENTS.md` to reflect the yield-prediction experiment contract.
 - Recorded the first verified regression baseline in `results.tsv` with `val_rmse=2.172623` and `val_r2=-3.951839`.
 - Improved the base-feature benchmark to `val_rmse=0.933462` and `val_r2=0.085906` by simplifying the model to a regularized linear regressor.
+- Improved the linear baseline further to `val_rmse=0.926608` and `val_r2=0.099279` by tuning learning rate and weight decay.
+- Added `weather.py` to fetch SILO DataDrill daily weather by snapped grid cell, aggregate monthly summaries, and build an enriched v2 parquet.
+- Generalized `prepare.py` so it can automatically prefer the v2 parquet and use all numeric non-leaky columns as model features.
+- Improved the weather-aware baseline to `val_rmse=0.799926` and `val_r2=0.328729` by reducing the weather pass to a compact three-feature set.

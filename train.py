@@ -9,6 +9,7 @@ Usage:
 from __future__ import annotations
 
 import math
+import os
 import time
 
 import mlx.core as mx
@@ -21,8 +22,8 @@ from prepare import TIME_BUDGET, compute_regression_metrics, inverse_transform_t
 
 SEED = 42
 BATCH_SIZE = 4096
-LEARNING_RATE = 3e-4
-WEIGHT_DECAY = 1e-3
+LEARNING_RATE = float(os.environ.get("LEARNING_RATE", "1e-3"))
+WEIGHT_DECAY = float(os.environ.get("WEIGHT_DECAY", "1e-4"))
 HIDDEN_DIMS = ()
 LOSS_NAME = "mse"
 

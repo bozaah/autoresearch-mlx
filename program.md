@@ -14,6 +14,7 @@ Before starting experiments:
    - `train.py`
 2. Verify the source dataset exists at `data/wheat_das_2020_2024.parquet`.
 3. Run `uv run prepare.py` to build deterministic prepared artifacts.
+   - If weather enrichment is in scope, run `uv run weather.py all --username your@email.com` first so `prepare.py` can pick up the v2 parquet.
 4. Initialize `results.tsv` if needed.
 5. Run `uv run train.py` once to establish the hardware-local baseline. Do not copy prior metrics from another machine.
 
@@ -35,6 +36,7 @@ Before starting experiments:
 **You should generally not modify without explicit need:**
 
 - `prepare.py`, unless the experiment requires a deliberate change to feature construction, split logic, or evaluation inputs.
+- `weather.py`, unless the experiment requires a deliberate change to SILO sourcing or weather covariate construction.
 - `README.md`, `program.md`, or `results.tsv` except to keep the repo contract accurate.
 
 **You cannot do:**

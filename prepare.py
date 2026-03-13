@@ -1,9 +1,10 @@
 """
-Prepare supervised yield-prediction artifacts from the base parquet dataset.
+Prepare supervised yield-prediction artifacts from the base or enriched parquet dataset.
 
 Usage:
     uv run prepare.py
     uv run prepare.py --force
+    uv run prepare.py --data-path data/wheat_das_2020_2024_v2.parquet
 """
 
 from __future__ import annotations
@@ -17,11 +18,13 @@ from pathlib import Path
 import numpy as np
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
+import pyarrow.types as pat
 
 TIME_BUDGET = int(os.environ.get("TIME_BUDGET_SECONDS", "300"))
 
 REPO_ROOT = Path(__file__).resolve().parent
-DATA_PATH = REPO_ROOT / "data" / "wheat_das_2020_2024.parquet"
+DATA_V1_PATH = REPO_ROOT / "data" / "wheat_das_2020_2024.parquet"
+DATA_V2_PATH = REPO_ROOT / "data" / "wheat_das_2020_2024_v2.parquet"
 PREP_DIR = REPO_ROOT / ".cache" / "yield_prediction_v1"
 PREPARED_DATA_PATH = PREP_DIR / "dataset.npz"
 METADATA_PATH = PREP_DIR / "metadata.json"
@@ -31,7 +34,19 @@ TARGET_COLUMN = "yield"
 TARGET_CROP = "WHEAT"
 TRAIN_YEARS = (2020, 2021, 2022, 2023)
 VAL_YEARS = (2024,)
-FEATURE_COLUMNS = ("year", "area_ha", "pred_prob", "centroid_lon", "centroid_lat")
+BASE_FEATURE_COLUMNS = ("year", "pred_prob", "area_ha", "centroid_lon", "centroid_lat")
+COMPACT_V2_WEATHER_COLUMNS = (
+    "weather_inseason_rain_mm",
+    "weather_outseason_rain_mm",
+    "weather_inseason_et_short_crop_sum_mm",
+)
+EXCLUDED_FEATURE_COLUMNS = {
+    ENTITY_COLUMN,
+    "OBJECTID",
+    "crop_name",
+    TARGET_COLUMN,
+    "production",
+}
 REQUIRED_COLUMNS = (
     ENTITY_COLUMN,
     "OBJECTID",
@@ -44,6 +59,10 @@ REQUIRED_COLUMNS = (
     "centroid_lon",
     "centroid_lat",
 )
+
+
+def resolve_default_data_path() -> Path:
+    return DATA_V2_PATH if DATA_V2_PATH.exists() else DATA_V1_PATH
 
 
 def _require_source_file(data_path: Path) -> None:
@@ -96,6 +115,22 @@ def _require_unique_entity_year(entity_ids: list[str], years: np.ndarray) -> Non
         seen.add(key)
 
 
+def _numeric_feature_columns(table) -> tuple[str, ...]:
+    column_names = set(table.column_names)
+    selected = list(BASE_FEATURE_COLUMNS)
+    if "weather_inseason_rain_mm" in column_names:
+        for name in COMPACT_V2_WEATHER_COLUMNS:
+            if name not in column_names:
+                raise ValueError(f"Expected compact v2 weather feature {name!r} to exist in the enriched parquet.")
+            selected.append(name)
+        return tuple(selected)
+
+    for name in BASE_FEATURE_COLUMNS:
+        if name not in column_names:
+            raise ValueError(f"Missing expected base feature column: {name}")
+    return tuple(BASE_FEATURE_COLUMNS)
+
+
 def _to_numpy_float(table, column_name: str) -> np.ndarray:
     values = table[column_name].to_numpy(zero_copy_only=False)
     array = np.asarray(values, dtype=np.float32)
@@ -104,10 +139,10 @@ def _to_numpy_float(table, column_name: str) -> np.ndarray:
     return array
 
 
-def _build_feature_matrix(table) -> np.ndarray:
-    arrays = [_to_numpy_float(table, column_name) for column_name in FEATURE_COLUMNS]
+def _build_feature_matrix(table, feature_columns: tuple[str, ...]) -> np.ndarray:
+    arrays = [_to_numpy_float(table, column_name) for column_name in feature_columns]
     matrix = np.column_stack(arrays).astype(np.float32, copy=False)
-    if matrix.ndim != 2 or matrix.shape[1] != len(FEATURE_COLUMNS):
+    if matrix.ndim != 2 or matrix.shape[1] != len(feature_columns):
         raise ValueError(f"Feature matrix has unexpected shape: {matrix.shape}")
     return matrix
 
@@ -123,21 +158,24 @@ def _standardize(values: np.ndarray, mean: np.ndarray, std: np.ndarray) -> np.nd
     return ((values - mean) / std).astype(np.float32, copy=False)
 
 
-def build_prepared_dataset(data_path: Path = DATA_PATH) -> dict[str, object]:
+def build_prepared_dataset(data_path: Path | None = None) -> dict[str, object]:
+    data_path = data_path or resolve_default_data_path()
     _require_source_file(data_path)
 
-    table = pq.read_table(data_path, columns=list(REQUIRED_COLUMNS))
+    table = pq.read_table(data_path)
     _require_columns(table, REQUIRED_COLUMNS)
     table = _filter_target_crop(table)
     table, dropped_targets = _drop_null_targets(table)
-    _require_no_nulls(table, FEATURE_COLUMNS + (ENTITY_COLUMN,))
+
+    feature_columns = _numeric_feature_columns(table)
+    _require_no_nulls(table, feature_columns + (ENTITY_COLUMN,))
 
     entity_ids = table[ENTITY_COLUMN].to_pylist()
     years = np.asarray(table["year"].to_numpy(zero_copy_only=False), dtype=np.int64)
     _validate_years(years)
     _require_unique_entity_year(entity_ids, years)
 
-    features = _build_feature_matrix(table)
+    features = _build_feature_matrix(table, feature_columns)
     target = _to_numpy_float(table, TARGET_COLUMN)
 
     if np.any(np.asarray(table["area_ha"].to_numpy(zero_copy_only=False), dtype=np.float32) <= 0):
@@ -174,8 +212,8 @@ def build_prepared_dataset(data_path: Path = DATA_PATH) -> dict[str, object]:
             "entity_column": ENTITY_COLUMN,
             "target_column": TARGET_COLUMN,
             "target_crop": TARGET_CROP,
-            "feature_columns": list(FEATURE_COLUMNS),
-            "ignored_columns": ["OBJECTID", "production", "crop_name"],
+            "feature_columns": list(feature_columns),
+            "ignored_columns": sorted(EXCLUDED_FEATURE_COLUMNS),
             "excluded_as_leakage": ["production"],
             "train_years": list(TRAIN_YEARS),
             "val_years": list(VAL_YEARS),
@@ -246,23 +284,27 @@ def compute_regression_metrics(predictions: np.ndarray, targets: np.ndarray) -> 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Prepare yield prediction artifacts.")
     parser.add_argument("--force", action="store_true", help="Rebuild artifacts even if they already exist.")
+    parser.add_argument("--data-path", type=Path, default=None, help="Explicit parquet input to prepare.")
     args = parser.parse_args()
 
+    data_path = args.data_path or resolve_default_data_path()
     if PREPARED_DATA_PATH.exists() and METADATA_PATH.exists() and not args.force:
         print(f"Prepared dataset already exists at {PREP_DIR}")
+        print(f"Current default data path: {data_path}")
         return
 
     t0 = time.time()
-    dataset = build_prepared_dataset()
+    dataset = build_prepared_dataset(data_path=data_path)
     save_prepared_dataset(dataset)
     metadata = dataset["metadata"]
     elapsed = time.time() - t0
 
     print(f"Prepared dataset written to {PREP_DIR}")
+    print(f"Source data: {metadata['data_path']}")
     print(f"Rows kept: {metadata['total_rows']}")
     print(f"Train rows: {metadata['train_rows']} ({metadata['train_years']})")
     print(f"Val rows:   {metadata['val_rows']} ({metadata['val_years']})")
-    print(f"Features:   {', '.join(metadata['feature_columns'])}")
+    print(f"Num features: {len(metadata['feature_columns'])}")
     print(f"Target:     {metadata['target_column']}")
     print(f"Elapsed:    {elapsed:.1f}s")
 
