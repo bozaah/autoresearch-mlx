@@ -1,367 +1,271 @@
 """
-One-time data preparation for autoresearch experiments.
-Downloads data shards and trains a BPE tokenizer.
+Prepare supervised yield-prediction artifacts from the base parquet dataset.
 
 Usage:
-    python prepare.py                  # full prep (download + tokenizer)
-    python prepare.py --num-shards 8   # download only 8 shards (for testing)
-
-Data and tokenizer are stored in ~/.cache/autoresearch/.
+    uv run prepare.py
+    uv run prepare.py --force
 """
 
+from __future__ import annotations
+
 import argparse
-import math
+import json
 import os
-import pickle
-import sys
 import time
-from multiprocessing import Pool
+from pathlib import Path
 
-import mlx.core as mx
 import numpy as np
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
-import requests
-import rustbpe
-import tiktoken
 
-# ---------------------------------------------------------------------------
-# Constants (fixed, do not modify)
-# ---------------------------------------------------------------------------
+TIME_BUDGET = int(os.environ.get("TIME_BUDGET_SECONDS", "300"))
 
-MAX_SEQ_LEN = 2048
-TIME_BUDGET = 300
-EVAL_TOKENS = 3 * 524288
+REPO_ROOT = Path(__file__).resolve().parent
+DATA_PATH = REPO_ROOT / "data" / "wheat_das_2020_2024.parquet"
+PREP_DIR = REPO_ROOT / ".cache" / "yield_prediction_v1"
+PREPARED_DATA_PATH = PREP_DIR / "dataset.npz"
+METADATA_PATH = PREP_DIR / "metadata.json"
 
-# ---------------------------------------------------------------------------
-# Configuration
-# ---------------------------------------------------------------------------
-
-CACHE_DIR = os.path.join(os.path.expanduser("~"), ".cache", "autoresearch")
-DATA_DIR = os.path.join(CACHE_DIR, "data")
-TOKENIZER_DIR = os.path.join(CACHE_DIR, "tokenizer")
-BASE_URL = "https://huggingface.co/datasets/karpathy/climbmix-400b-shuffle/resolve/main"
-MAX_SHARD = 6542
-VAL_SHARD = MAX_SHARD
-VAL_FILENAME = f"shard_{VAL_SHARD:05d}.parquet"
-VOCAB_SIZE = 8192
-
-SPLIT_PATTERN = r"""'(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?+\p{L}+|\p{N}{1,2}| ?[^\s\p{L}\p{N}]++[\r\n]*|\s*[\r\n]|\s+(?!\S)|\s+"""
-
-SPECIAL_TOKENS = [f"<|reserved_{i}|>" for i in range(4)]
-BOS_TOKEN = "<|reserved_0|>"
+ENTITY_COLUMN = "paddock_uid"
+TARGET_COLUMN = "yield"
+TARGET_CROP = "WHEAT"
+TRAIN_YEARS = (2020, 2021, 2022, 2023)
+VAL_YEARS = (2024,)
+FEATURE_COLUMNS = ("year", "area_ha", "pred_prob", "centroid_lon", "centroid_lat")
+REQUIRED_COLUMNS = (
+    ENTITY_COLUMN,
+    "OBJECTID",
+    "year",
+    "crop_name",
+    "pred_prob",
+    "area_ha",
+    TARGET_COLUMN,
+    "production",
+    "centroid_lon",
+    "centroid_lat",
+)
 
 
-def download_single_shard(index):
-    """Download one parquet shard with retries. Returns True on success."""
-    filename = f"shard_{index:05d}.parquet"
-    filepath = os.path.join(DATA_DIR, filename)
-    if os.path.exists(filepath):
-        return True
-
-    url = f"{BASE_URL}/{filename}"
-    max_attempts = 5
-    for attempt in range(1, max_attempts + 1):
-        try:
-            response = requests.get(url, stream=True, timeout=30)
-            response.raise_for_status()
-            temp_path = filepath + ".tmp"
-            with open(temp_path, "wb") as handle:
-                for chunk in response.iter_content(chunk_size=1024 * 1024):
-                    if chunk:
-                        handle.write(chunk)
-            os.rename(temp_path, filepath)
-            print(f"  Downloaded {filename}")
-            return True
-        except (requests.RequestException, IOError) as exc:
-            print(f"  Attempt {attempt}/{max_attempts} failed for {filename}: {exc}")
-            for path in [filepath + ".tmp", filepath]:
-                if os.path.exists(path):
-                    try:
-                        os.remove(path)
-                    except OSError:
-                        pass
-            if attempt < max_attempts:
-                time.sleep(2**attempt)
-    return False
+def _require_source_file(data_path: Path) -> None:
+    if not data_path.exists():
+        raise FileNotFoundError(f"Missing source parquet at {data_path}")
 
 
-def download_data(num_shards, download_workers=8):
-    """Download training shards + pinned validation shard."""
-    os.makedirs(DATA_DIR, exist_ok=True)
-    num_train = min(num_shards, MAX_SHARD)
-    ids = list(range(num_train))
-    if VAL_SHARD not in ids:
-        ids.append(VAL_SHARD)
+def _require_columns(table, required_columns: tuple[str, ...]) -> None:
+    missing = [name for name in required_columns if name not in table.column_names]
+    if missing:
+        raise ValueError(f"Missing required columns: {missing}")
 
-    existing = sum(
-        1 for index in ids if os.path.exists(os.path.join(DATA_DIR, f"shard_{index:05d}.parquet"))
+
+def _filter_target_crop(table):
+    crop_names = set(table["crop_name"].to_pylist())
+    if TARGET_CROP not in crop_names:
+        raise ValueError(f"Expected crop_name to include {TARGET_CROP!r}, found {sorted(crop_names)!r}")
+
+    if crop_names != {TARGET_CROP}:
+        before = table.num_rows
+        mask = pc.equal(table["crop_name"], TARGET_CROP)
+        table = table.filter(mask)
+        removed = before - table.num_rows
+        print(f"Filtered out {removed} non-{TARGET_CROP} rows.")
+
+    return table
+
+
+def _drop_null_targets(table):
+    before = table.num_rows
+    table = table.filter(pc.is_valid(table[TARGET_COLUMN]))
+    dropped = before - table.num_rows
+    if dropped:
+        print(f"Dropped {dropped} rows with null {TARGET_COLUMN}.")
+    return table, dropped
+
+
+def _require_no_nulls(table, columns: tuple[str, ...]) -> None:
+    nulls = {name: table[name].null_count for name in columns if table[name].null_count > 0}
+    if nulls:
+        raise ValueError(f"Nulls in required feature columns: {nulls}")
+
+
+def _require_unique_entity_year(entity_ids: list[str], years: np.ndarray) -> None:
+    seen = set()
+    for entity_id, year in zip(entity_ids, years.tolist()):
+        key = (entity_id, int(year))
+        if key in seen:
+            raise ValueError(f"Duplicate {ENTITY_COLUMN}+year detected: {key}")
+        seen.add(key)
+
+
+def _to_numpy_float(table, column_name: str) -> np.ndarray:
+    values = table[column_name].to_numpy(zero_copy_only=False)
+    array = np.asarray(values, dtype=np.float32)
+    if not np.all(np.isfinite(array)):
+        raise ValueError(f"Column {column_name} contains non-finite values.")
+    return array
+
+
+def _build_feature_matrix(table) -> np.ndarray:
+    arrays = [_to_numpy_float(table, column_name) for column_name in FEATURE_COLUMNS]
+    matrix = np.column_stack(arrays).astype(np.float32, copy=False)
+    if matrix.ndim != 2 or matrix.shape[1] != len(FEATURE_COLUMNS):
+        raise ValueError(f"Feature matrix has unexpected shape: {matrix.shape}")
+    return matrix
+
+
+def _validate_years(years: np.ndarray) -> None:
+    known_years = set(TRAIN_YEARS) | set(VAL_YEARS)
+    unknown = sorted(set(years.tolist()) - known_years)
+    if unknown:
+        raise ValueError(f"Found years outside configured split policy: {unknown}")
+
+
+def _standardize(values: np.ndarray, mean: np.ndarray, std: np.ndarray) -> np.ndarray:
+    return ((values - mean) / std).astype(np.float32, copy=False)
+
+
+def build_prepared_dataset(data_path: Path = DATA_PATH) -> dict[str, object]:
+    _require_source_file(data_path)
+
+    table = pq.read_table(data_path, columns=list(REQUIRED_COLUMNS))
+    _require_columns(table, REQUIRED_COLUMNS)
+    table = _filter_target_crop(table)
+    table, dropped_targets = _drop_null_targets(table)
+    _require_no_nulls(table, FEATURE_COLUMNS + (ENTITY_COLUMN,))
+
+    entity_ids = table[ENTITY_COLUMN].to_pylist()
+    years = np.asarray(table["year"].to_numpy(zero_copy_only=False), dtype=np.int64)
+    _validate_years(years)
+    _require_unique_entity_year(entity_ids, years)
+
+    features = _build_feature_matrix(table)
+    target = _to_numpy_float(table, TARGET_COLUMN)
+
+    if np.any(np.asarray(table["area_ha"].to_numpy(zero_copy_only=False), dtype=np.float32) <= 0):
+        raise ValueError("Found non-positive area_ha values.")
+
+    train_mask = np.isin(years, TRAIN_YEARS)
+    val_mask = np.isin(years, VAL_YEARS)
+    if not train_mask.any():
+        raise ValueError("Training split is empty.")
+    if not val_mask.any():
+        raise ValueError("Validation split is empty.")
+
+    x_train_raw = features[train_mask]
+    x_val_raw = features[val_mask]
+    y_train_raw = target[train_mask]
+    y_val_raw = target[val_mask]
+
+    feature_mean = x_train_raw.mean(axis=0, dtype=np.float64).astype(np.float32)
+    feature_std = x_train_raw.std(axis=0, dtype=np.float64).astype(np.float32)
+    feature_std[feature_std == 0] = 1.0
+
+    y_mean = float(y_train_raw.mean(dtype=np.float64))
+    y_std = float(y_train_raw.std(dtype=np.float64))
+    if not np.isfinite(y_std) or y_std <= 0:
+        raise ValueError(f"Target standard deviation must be positive, got {y_std}.")
+
+    dataset = {
+        "X_train": _standardize(x_train_raw, feature_mean, feature_std),
+        "X_val": _standardize(x_val_raw, feature_mean, feature_std),
+        "y_train": ((y_train_raw - y_mean) / y_std).astype(np.float32, copy=False),
+        "y_val": y_val_raw.astype(np.float32, copy=False),
+        "metadata": {
+            "data_path": str(data_path),
+            "entity_column": ENTITY_COLUMN,
+            "target_column": TARGET_COLUMN,
+            "target_crop": TARGET_CROP,
+            "feature_columns": list(FEATURE_COLUMNS),
+            "ignored_columns": ["OBJECTID", "production", "crop_name"],
+            "excluded_as_leakage": ["production"],
+            "train_years": list(TRAIN_YEARS),
+            "val_years": list(VAL_YEARS),
+            "train_rows": int(x_train_raw.shape[0]),
+            "val_rows": int(x_val_raw.shape[0]),
+            "total_rows": int(table.num_rows),
+            "dropped_null_targets": int(dropped_targets),
+            "feature_mean": feature_mean.tolist(),
+            "feature_std": feature_std.tolist(),
+            "target_mean": y_mean,
+            "target_std": y_std,
+        },
+    }
+    return dataset
+
+
+def save_prepared_dataset(dataset: dict[str, object], output_dir: Path = PREP_DIR) -> None:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(
+        output_dir / PREPARED_DATA_PATH.name,
+        X_train=dataset["X_train"],
+        X_val=dataset["X_val"],
+        y_train=dataset["y_train"],
+        y_val=dataset["y_val"],
     )
-    if existing == len(ids):
-        print(f"Data: all {len(ids)} shards already downloaded at {DATA_DIR}")
+    with open(output_dir / METADATA_PATH.name, "w", encoding="utf-8") as handle:
+        json.dump(dataset["metadata"], handle, indent=2, sort_keys=True)
+
+
+def load_prepared_dataset(output_dir: Path = PREP_DIR) -> dict[str, object]:
+    dataset_path = output_dir / PREPARED_DATA_PATH.name
+    metadata_path = output_dir / METADATA_PATH.name
+    if not dataset_path.exists() or not metadata_path.exists():
+        raise FileNotFoundError(
+            f"Prepared dataset not found in {output_dir}. Run `uv run prepare.py` first."
+        )
+
+    arrays = np.load(dataset_path)
+    with open(metadata_path, "r", encoding="utf-8") as handle:
+        metadata = json.load(handle)
+
+    return {
+        "X_train": arrays["X_train"].astype(np.float32, copy=False),
+        "X_val": arrays["X_val"].astype(np.float32, copy=False),
+        "y_train": arrays["y_train"].astype(np.float32, copy=False),
+        "y_val": arrays["y_val"].astype(np.float32, copy=False),
+        "metadata": metadata,
+    }
+
+
+def inverse_transform_targets(values: np.ndarray, metadata: dict[str, object]) -> np.ndarray:
+    return values * np.float32(metadata["target_std"]) + np.float32(metadata["target_mean"])
+
+
+def compute_regression_metrics(predictions: np.ndarray, targets: np.ndarray) -> tuple[float, float]:
+    predictions = np.asarray(predictions, dtype=np.float64)
+    targets = np.asarray(targets, dtype=np.float64)
+    residual = predictions - targets
+    rmse = float(np.sqrt(np.mean(residual**2)))
+    centered = targets - np.mean(targets)
+    denominator = float(np.sum(centered**2))
+    if denominator <= 0:
+        raise ValueError("Cannot compute R2 with zero target variance.")
+    r2 = float(1.0 - np.sum(residual**2) / denominator)
+    return rmse, r2
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Prepare yield prediction artifacts.")
+    parser.add_argument("--force", action="store_true", help="Rebuild artifacts even if they already exist.")
+    args = parser.parse_args()
+
+    if PREPARED_DATA_PATH.exists() and METADATA_PATH.exists() and not args.force:
+        print(f"Prepared dataset already exists at {PREP_DIR}")
         return
 
-    needed = len(ids) - existing
-    print(f"Data: downloading {needed} shards ({existing} already exist)...")
-
-    workers = max(1, min(download_workers, needed))
-    with Pool(processes=workers) as pool:
-        results = pool.map(download_single_shard, ids)
-
-    ok = sum(1 for result in results if result)
-    print(f"Data: {ok}/{len(ids)} shards ready at {DATA_DIR}")
-
-
-def list_parquet_files():
-    """Return sorted list of parquet file paths in the data directory."""
-    files = sorted(name for name in os.listdir(DATA_DIR) if name.endswith(".parquet") and not name.endswith(".tmp"))
-    return [os.path.join(DATA_DIR, name) for name in files]
-
-
-def text_iterator(max_chars=1_000_000_000, doc_cap=10_000):
-    """Yield documents from training split (all shards except pinned val shard)."""
-    parquet_paths = [path for path in list_parquet_files() if not path.endswith(VAL_FILENAME)]
-    nchars = 0
-    for filepath in parquet_paths:
-        parquet_file = pq.ParquetFile(filepath)
-        for rg_idx in range(parquet_file.num_row_groups):
-            row_group = parquet_file.read_row_group(rg_idx)
-            for text in row_group.column("text").to_pylist():
-                doc = text[:doc_cap] if len(text) > doc_cap else text
-                nchars += len(doc)
-                yield doc
-                if nchars >= max_chars:
-                    return
-
-
-def train_tokenizer():
-    """Train BPE tokenizer using rustbpe, save as tiktoken pickle."""
-    tokenizer_pkl = os.path.join(TOKENIZER_DIR, "tokenizer.pkl")
-    token_bytes_path = os.path.join(TOKENIZER_DIR, "token_bytes.npy")
-
-    if os.path.exists(tokenizer_pkl) and os.path.exists(token_bytes_path):
-        print(f"Tokenizer: already trained at {TOKENIZER_DIR}")
-        return
-
-    os.makedirs(TOKENIZER_DIR, exist_ok=True)
-
-    parquet_files = list_parquet_files()
-    if len(parquet_files) < 2:
-        print("Tokenizer: need at least 2 data shards (1 train + 1 val). Download more data first.")
-        sys.exit(1)
-
-    print("Tokenizer: training BPE tokenizer...")
     t0 = time.time()
+    dataset = build_prepared_dataset()
+    save_prepared_dataset(dataset)
+    metadata = dataset["metadata"]
+    elapsed = time.time() - t0
 
-    tokenizer = rustbpe.Tokenizer()
-    vocab_size_no_special = VOCAB_SIZE - len(SPECIAL_TOKENS)
-    tokenizer.train_from_iterator(text_iterator(), vocab_size_no_special, pattern=SPLIT_PATTERN)
-
-    pattern = tokenizer.get_pattern()
-    mergeable_ranks = {bytes(key): value for key, value in tokenizer.get_mergeable_ranks()}
-    tokens_offset = len(mergeable_ranks)
-    special_tokens = {name: tokens_offset + i for i, name in enumerate(SPECIAL_TOKENS)}
-    enc = tiktoken.Encoding(
-        name="rustbpe",
-        pat_str=pattern,
-        mergeable_ranks=mergeable_ranks,
-        special_tokens=special_tokens,
-    )
-
-    with open(tokenizer_pkl, "wb") as handle:
-        pickle.dump(enc, handle)
-
-    t1 = time.time()
-    print(f"Tokenizer: trained in {t1 - t0:.1f}s, saved to {tokenizer_pkl}")
-
-    print("Tokenizer: building token_bytes lookup...")
-    special_set = set(SPECIAL_TOKENS)
-    token_bytes_list = []
-    for token_id in range(enc.n_vocab):
-        token_str = enc.decode([token_id])
-        if token_str in special_set:
-            token_bytes_list.append(0)
-        else:
-            token_bytes_list.append(len(token_str.encode("utf-8")))
-    token_bytes = np.array(token_bytes_list, dtype=np.int32)
-    np.save(token_bytes_path, token_bytes)
-    print(f"Tokenizer: saved token_bytes to {token_bytes_path}")
-
-    test = "Hello world! Numbers: 123. Unicode: 你好"
-    encoded = enc.encode_ordinary(test)
-    decoded = enc.decode(encoded)
-    assert decoded == test, f"Tokenizer roundtrip failed: {test!r} -> {decoded!r}"
-    print(f"Tokenizer: sanity check passed (vocab_size={enc.n_vocab})")
-
-
-class Tokenizer:
-    """Minimal tokenizer wrapper. Training is handled above."""
-
-    def __init__(self, enc):
-        self.enc = enc
-        self.bos_token_id = enc.encode_single_token(BOS_TOKEN)
-
-    @classmethod
-    def from_directory(cls, tokenizer_dir=TOKENIZER_DIR):
-        with open(os.path.join(tokenizer_dir, "tokenizer.pkl"), "rb") as handle:
-            enc = pickle.load(handle)
-        return cls(enc)
-
-    def get_vocab_size(self):
-        return self.enc.n_vocab
-
-    def get_bos_token_id(self):
-        return self.bos_token_id
-
-    def encode(self, text, prepend=None, num_threads=8):
-        if prepend is not None:
-            prepend_id = prepend if isinstance(prepend, int) else self.enc.encode_single_token(prepend)
-        if isinstance(text, str):
-            ids = self.enc.encode_ordinary(text)
-            if prepend is not None:
-                ids.insert(0, prepend_id)
-        elif isinstance(text, list):
-            ids = self.enc.encode_ordinary_batch(text, num_threads=num_threads)
-            if prepend is not None:
-                for row in ids:
-                    row.insert(0, prepend_id)
-        else:
-            raise ValueError(f"Invalid input type: {type(text)}")
-        return ids
-
-    def decode(self, ids):
-        return self.enc.decode(ids)
-
-
-def get_token_bytes():
-    path = os.path.join(TOKENIZER_DIR, "token_bytes.npy")
-    if not os.path.exists(path):
-        raise FileNotFoundError(f"Missing token_bytes lookup at {path}. Run prepare.py first.")
-    token_bytes = np.load(path)
-    return mx.array(token_bytes, dtype=mx.int32)
-
-
-def _document_batches(split, tokenizer_batch_size=128):
-    """Infinite iterator over document batches from parquet files."""
-    parquet_paths = list_parquet_files()
-    assert len(parquet_paths) > 0, "No parquet files found. Run prepare.py first."
-    val_path = os.path.join(DATA_DIR, VAL_FILENAME)
-    if split == "train":
-        parquet_paths = [path for path in parquet_paths if path != val_path]
-    else:
-        parquet_paths = [val_path]
-    epoch = 1
-    while True:
-        for filepath in parquet_paths:
-            parquet_file = pq.ParquetFile(filepath)
-            for rg_idx in range(parquet_file.num_row_groups):
-                row_group = parquet_file.read_row_group(rg_idx)
-                batch = row_group.column("text").to_pylist()
-                for i in range(0, len(batch), tokenizer_batch_size):
-                    yield batch[i:i + tokenizer_batch_size], epoch
-        epoch += 1
-
-
-def make_dataloader(tokenizer, batch_size, seq_len, split, buffer_size=1000):
-    """
-    BOS-aligned dataloader with best-fit packing.
-    Every row starts with BOS. Documents packed using best-fit to minimize cropping.
-    When no document fits remaining space, crops shortest doc to fill exactly.
-    100% utilization (no padding).
-    """
-    assert split in ["train", "val"]
-    row_capacity = seq_len + 1
-    batches = _document_batches(split)
-    bos_token = tokenizer.get_bos_token_id()
-    doc_buffer = []
-    epoch = 1
-
-    def refill_buffer():
-        nonlocal epoch
-        doc_batch, epoch = next(batches)
-        token_lists = tokenizer.encode(doc_batch, prepend=bos_token)
-        doc_buffer.extend(token_lists)
-
-    while True:
-        all_rows = []
-        for _ in range(batch_size):
-            row = []
-            pos = 0
-            while pos < row_capacity:
-                while len(doc_buffer) < buffer_size:
-                    refill_buffer()
-
-                remaining = row_capacity - pos
-                best_idx = -1
-                best_len = 0
-                for index, doc in enumerate(doc_buffer):
-                    doc_len = len(doc)
-                    if doc_len <= remaining and doc_len > best_len:
-                        best_idx = index
-                        best_len = doc_len
-
-                if best_idx >= 0:
-                    doc = doc_buffer.pop(best_idx)
-                    row.extend(doc)
-                    pos += len(doc)
-                else:
-                    shortest_idx = min(range(len(doc_buffer)), key=lambda index: len(doc_buffer[index]))
-                    doc = doc_buffer.pop(shortest_idx)
-                    row.extend(doc[:remaining])
-                    pos += remaining
-
-            all_rows.append(row[:row_capacity])
-
-        row_array = mx.array(all_rows, dtype=mx.int32)
-        inputs = row_array[:, :-1]
-        targets = row_array[:, 1:]
-        yield inputs, targets, epoch
-
-
-def evaluate_bpb(model, tokenizer, batch_size):
-    """
-    Bits per byte (BPB): vocab size-independent evaluation metric.
-    Sums per-token cross-entropy (in nats), sums target byte lengths,
-    then converts nats/byte to bits/byte. Special tokens (byte length 0)
-    are excluded from both sums.
-    Uses fixed MAX_SEQ_LEN so results are comparable across configs.
-    """
-    token_bytes = get_token_bytes()
-    val_loader = make_dataloader(tokenizer, batch_size, MAX_SEQ_LEN, "val")
-    steps = EVAL_TOKENS // (batch_size * MAX_SEQ_LEN)
-    total_nats = 0.0
-    total_bytes = 0
-
-    for _ in range(steps):
-        x, y, _ = next(val_loader)
-        loss_flat = model(x, y, reduction="none").reshape(-1)
-        y_flat = y.reshape(-1)
-        nbytes = mx.take(token_bytes, y_flat, axis=0)
-        mask = nbytes > 0
-        total_nats += mx.sum(loss_flat * mask).item()
-        total_bytes += int(mx.sum(nbytes).item())
-
-    if total_bytes == 0:
-        return float("inf")
-    return total_nats / (math.log(2) * total_bytes)
+    print(f"Prepared dataset written to {PREP_DIR}")
+    print(f"Rows kept: {metadata['total_rows']}")
+    print(f"Train rows: {metadata['train_rows']} ({metadata['train_years']})")
+    print(f"Val rows:   {metadata['val_rows']} ({metadata['val_years']})")
+    print(f"Features:   {', '.join(metadata['feature_columns'])}")
+    print(f"Target:     {metadata['target_column']}")
+    print(f"Elapsed:    {elapsed:.1f}s")
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Prepare data and tokenizer for autoresearch")
-    parser.add_argument(
-        "--num-shards",
-        type=int,
-        default=10,
-        help="Number of training shards to download (-1 = all). Val shard is always pinned.",
-    )
-    parser.add_argument("--download-workers", type=int, default=8, help="Number of parallel download workers")
-    args = parser.parse_args()
-
-    num_shards = MAX_SHARD if args.num_shards == -1 else args.num_shards
-
-    print(f"Cache directory: {CACHE_DIR}")
-    print()
-    download_data(num_shards, download_workers=args.download_workers)
-    print()
-    train_tokenizer()
-    print()
-    print("Done! Ready to train.")
+    main()

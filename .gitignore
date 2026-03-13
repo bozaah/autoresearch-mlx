@@ -1,5 +1,6 @@
 .DS_Store
 .venv/
+.cache/
 __pycache__/
 *.pyc
 *.log
@@ -7,3 +8,4 @@ run.log
 surfaces.txt
 surface-verify-prompt.md
 build-2-closeout.md
+data/*
