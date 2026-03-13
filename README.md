@@ -65,9 +65,9 @@ Current v1 assumptions and checks:
 
 Current baseline from this repo state:
 
-- `val_rmse = 0.785399`
-- `val_r2 = 0.352890`
-- description: compact weather pass with in-season rain, in-season ETo, and October ETo
+- `val_rmse = 0.777855`
+- `val_r2 = 0.365261`
+- description: compact weather pass with in-season rain, in-season ETo, October ETo, and September Tmax
 
 `train.py` prints a final summary like:
 
@@ -100,6 +100,7 @@ The current compact weather baseline trains on these numeric inputs:
 - `weather_inseason_rain_mm`
 - `weather_inseason_et_short_crop_sum_mm`
 - `weather_oct_et_short_crop_sum_mm`
+- `weather_sep_tmax_mean_c`
 ## Weather Pipeline
 
 `weather.py` builds an enriched v2 parquet in separate steps:

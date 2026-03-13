@@ -4,3 +4,5 @@ working	0.926608	0.099279	keep	tune linear MSE regressor to lr 1e-3 and weight d
 working-v2	1.059099	-0.176714	discard	first linear baseline on v2 weather features
 working-v2-compact	0.799926	0.328729	keep	compact weather pass with inseason rain outseason rain and inseason eto
 working-v2-compact-oct-eto	0.785399	0.352890	keep	replace outseason rain with october eto in compact weather pass
+working-v2-compact-sep-tmax	0.786393	0.351251	discard	replace october eto with september tmax mean in compact weather pass
+working-v2-compact-oct-eto-plus-sep-tmax	0.777855	0.365261	keep	add september tmax mean on top of october eto compact weather pass
