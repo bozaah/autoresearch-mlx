@@ -18,3 +18,6 @@
 - Improved the weather-aware baseline to `val_rmse=0.799926` and `val_r2=0.328729` by reducing the weather pass to a compact three-feature set.
 - Improved the compact weather baseline further to `val_rmse=0.785399` and `val_r2=0.352890` by replacing out-of-season rainfall with October short-crop ETo.
 - Improved the compact weather baseline again to `val_rmse=0.777855` and `val_r2=0.365261` by adding September maximum temperature on top of the October ETo winner.
+- Extended `weather.py` and rebuilt `data/wheat_das_2020_2024_v2.parquet` with WA-specific daily-derived weather features for break timing, false break, heat stress, and frost stress.
+- Improved the compact weather baseline to `val_rmse=0.774196` and `val_r2=0.371218` by adding break timing after 25 April; the first false-break flag did not improve on that result.
+- Improved the compact weather baseline to `val_rmse=0.773658` and `val_r2=0.372093` by adding August-October frost nights; the first heat-days feature did not improve on the break-timing baseline.

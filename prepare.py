@@ -40,6 +40,8 @@ DEFAULT_COMPACT_V2_WEATHER_COLUMNS = (
     "weather_inseason_et_short_crop_sum_mm",
     "weather_oct_et_short_crop_sum_mm",
     "weather_sep_tmax_mean_c",
+    "weather_break_after_apr25_days",
+    "weather_frost_nights_aug_oct",
 )
 EXCLUDED_FEATURE_COLUMNS = {
     ENTITY_COLUMN,

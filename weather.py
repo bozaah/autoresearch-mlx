@@ -15,7 +15,7 @@ import csv
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import time
 from collections import defaultdict
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from io import StringIO
 from pathlib import Path
 import os
@@ -62,6 +62,15 @@ MONTH_KEYS = (
 )
 IN_SEASON_MONTH_KEYS = ("may", "jun", "jul", "aug", "sep", "oct")
 OUT_SEASON_MONTH_KEYS = ("prev_nov", "prev_dec", "jan", "feb", "mar", "apr")
+BREAK_START_MONTH = 4
+BREAK_START_DAY = 25
+BREAK_WINDOW_DAYS = 3
+BREAK_THRESHOLD_MM = 15.0
+POST_BREAK_WINDOW_DAYS = 10
+POST_BREAK_RAIN_THRESHOLD_MM = 10.0
+POST_BREAK_DRY_SPELL_DAYS = 7
+HEAT_THRESHOLD_C = 32.0
+FROST_THRESHOLD_C = 2.0
 
 
 def snap_to_grid(values: np.ndarray) -> np.ndarray:
@@ -219,6 +228,140 @@ def _parse_raw_csv(path: Path) -> list[dict[str, object]]:
     return rows
 
 
+def _daily_feature_names() -> tuple[str, ...]:
+    return (
+        "weather_break_found_flag",
+        "weather_break_after_apr25_days",
+        "weather_break_3day_rain_mm",
+        "weather_postbreak_10d_rain_mm",
+        "weather_postbreak_max_dry_spell_days",
+        "weather_false_break_flag",
+        "weather_heat_days_aug_nov",
+        "weather_frost_nights_aug_oct",
+    )
+
+
+def _max_zero_rain_streak(rain_values: list[float]) -> int:
+    best = 0
+    current = 0
+    for value in rain_values:
+        if value < 1.0:
+            current += 1
+            best = max(best, current)
+        else:
+            current = 0
+    return best
+
+
+def _compute_daily_wa_features(
+    daily_rows: list[dict[str, object]],
+    harvest_years: tuple[int, ...],
+) -> dict[int, dict[str, float]]:
+    by_date: dict[date, dict[str, float]] = {}
+    for row in daily_rows:
+        day = datetime.strptime(str(row["YYYY-MM-DD"]), "%Y-%m-%d").date()
+        by_date[day] = {
+            "daily_rain": float(row["daily_rain"]) if row["daily_rain"] else np.nan,
+            "max_temp": float(row["max_temp"]) if row["max_temp"] else np.nan,
+            "min_temp": float(row["min_temp"]) if row["min_temp"] else np.nan,
+        }
+
+    features_by_year: dict[int, dict[str, float]] = {}
+    for harvest_year in harvest_years:
+        break_start = date(harvest_year, BREAK_START_MONTH, BREAK_START_DAY)
+        break_end = date(harvest_year, 10, 31)
+        break_found = False
+        break_date = None
+        break_rain_total = 0.0
+        cursor = break_start
+        while cursor <= break_end:
+            window_days = [cursor + timedelta(days=offset) for offset in range(BREAK_WINDOW_DAYS)]
+            if window_days[-1] > break_end:
+                break
+            window_rain = 0.0
+            valid_window = True
+            for window_day in window_days:
+                row = by_date.get(window_day)
+                if row is None or not np.isfinite(row["daily_rain"]):
+                    valid_window = False
+                    break
+                window_rain += row["daily_rain"]
+            if valid_window and window_rain >= BREAK_THRESHOLD_MM:
+                break_found = True
+                break_date = cursor
+                break_rain_total = float(window_rain)
+                break
+            cursor += timedelta(days=1)
+
+        if break_found and break_date is not None:
+            post_break_days = [break_date + timedelta(days=offset) for offset in range(BREAK_WINDOW_DAYS, BREAK_WINDOW_DAYS + POST_BREAK_WINDOW_DAYS)]
+            post_break_rain = []
+            for day in post_break_days:
+                row = by_date.get(day)
+                post_break_rain.append(float(row["daily_rain"]) if row and np.isfinite(row["daily_rain"]) else 0.0)
+            post_break_10d_rain = float(sum(post_break_rain))
+            post_break_max_dry_spell = _max_zero_rain_streak(post_break_rain)
+            false_break = float(
+                (post_break_10d_rain < POST_BREAK_RAIN_THRESHOLD_MM)
+                or (post_break_max_dry_spell >= POST_BREAK_DRY_SPELL_DAYS)
+            )
+            break_after_apr25_days = float((break_date - break_start).days)
+        else:
+            post_break_10d_rain = 0.0
+            post_break_max_dry_spell = float(POST_BREAK_WINDOW_DAYS)
+            false_break = 0.0
+            break_after_apr25_days = 999.0
+
+        heat_start = date(harvest_year, 8, 1)
+        heat_end = date(harvest_year, 11, 30)
+        frost_start = date(harvest_year, 8, 1)
+        frost_end = date(harvest_year, 10, 31)
+        heat_days = 0
+        frost_nights = 0
+        cursor = heat_start
+        while cursor <= heat_end:
+            row = by_date.get(cursor)
+            if row is not None and np.isfinite(row["max_temp"]) and row["max_temp"] > HEAT_THRESHOLD_C:
+                heat_days += 1
+            if cursor <= frost_end and row is not None and np.isfinite(row["min_temp"]) and row["min_temp"] < FROST_THRESHOLD_C:
+                frost_nights += 1
+            cursor += timedelta(days=1)
+
+        features_by_year[harvest_year] = {
+            "weather_break_found_flag": float(break_found),
+            "weather_break_after_apr25_days": break_after_apr25_days,
+            "weather_break_3day_rain_mm": break_rain_total,
+            "weather_postbreak_10d_rain_mm": post_break_10d_rain,
+            "weather_postbreak_max_dry_spell_days": float(post_break_max_dry_spell),
+            "weather_false_break_flag": false_break,
+            "weather_heat_days_aug_nov": float(heat_days),
+            "weather_frost_nights_aug_oct": float(frost_nights),
+        }
+
+    return features_by_year
+
+
+def _daily_wa_feature_lookup(
+    raw_dir: Path,
+    harvest_years: tuple[int, ...],
+) -> dict[tuple[float, float, int], dict[str, float]]:
+    raw_files = sorted(raw_dir.glob("*.csv"))
+    if not raw_files:
+        raise FileNotFoundError(f"No raw weather files found in {raw_dir}. Run `uv run weather.py fetch` first.")
+
+    lookup: dict[tuple[float, float, int], dict[str, float]] = {}
+    for path in raw_files:
+        rows = _parse_raw_csv(path)
+        if not rows:
+            continue
+        lat = float(rows[0]["latitude"])
+        lon = float(rows[0]["longitude"])
+        features_by_year = _compute_daily_wa_features(rows, harvest_years)
+        for harvest_year, feature_map in features_by_year.items():
+            lookup[(lat, lon, harvest_year)] = feature_map
+    return lookup
+
+
 def build_monthly_weather(raw_dir: Path = WEATHER_CACHE_DIR, output_path: Path = MONTHLY_WEATHER_PATH) -> None:
     raw_files = sorted(raw_dir.glob("*.csv"))
     if not raw_files:
@@ -310,7 +453,7 @@ def _month_values(
     return values
 
 
-def _seasonal_feature_rows(base_table, monthly_lookup):
+def _seasonal_feature_rows(base_table, monthly_lookup, daily_wa_lookup):
     columns = {name: base_table[name].to_pylist() for name in base_table.column_names}
     weather_columns = defaultdict(list)
 
@@ -336,27 +479,38 @@ def _seasonal_feature_rows(base_table, monthly_lookup):
                     aggregate = float(sum(values) / len(values))
                 weather_columns[f"weather_{season_name}_{metric_name}"].append(aggregate)
 
+        daily_feature_map = daily_wa_lookup.get((lat, lon, harvest_year))
+        if daily_feature_map is None:
+            raise KeyError(f"Missing daily WA weather features for lat={lat}, lon={lon}, harvest_year={harvest_year}")
+        for feature_name in _daily_feature_names():
+            weather_columns[feature_name].append(float(daily_feature_map[feature_name]))
+
     return weather_columns
 
 
 def build_v2_dataset(
     data_path: Path = DATA_V1_PATH,
     monthly_path: Path = MONTHLY_WEATHER_PATH,
+    raw_dir: Path = WEATHER_CACHE_DIR,
     output_path: Path = DATA_V2_PATH,
     allow_partial: bool = False,
 ) -> None:
     base_table, _ = load_base_with_grid(data_path)
     monthly_table = pq.read_table(monthly_path)
     monthly_lookup = _monthly_lookup(monthly_table)
+    harvest_years = tuple(sorted({int(value) for value in base_table["year"].to_pylist()}))
+    daily_wa_lookup = _daily_wa_feature_lookup(raw_dir, harvest_years)
     if allow_partial:
         available_cells = {(key[0], key[1]) for key in monthly_lookup}
+        available_daily = {(key[0], key[1]) for key in daily_wa_lookup}
+        available_cells &= available_daily
         lat = np.asarray(base_table["weather_grid_lat"].to_numpy(zero_copy_only=False), dtype=np.float64)
         lon = np.asarray(base_table["weather_grid_lon"].to_numpy(zero_copy_only=False), dtype=np.float64)
         mask = np.asarray([(float(a), float(b)) in available_cells for a, b in zip(lat, lon)], dtype=bool)
         base_table = base_table.filter(pa.array(mask))
         if base_table.num_rows == 0:
             raise ValueError("Partial build requested, but no base rows matched the available monthly weather.")
-    weather_columns = _seasonal_feature_rows(base_table, monthly_lookup)
+    weather_columns = _seasonal_feature_rows(base_table, monthly_lookup, daily_wa_lookup)
 
     enriched = base_table
     for name, values in weather_columns.items():

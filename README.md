@@ -65,9 +65,9 @@ Current v1 assumptions and checks:
 
 Current baseline from this repo state:
 
-- `val_rmse = 0.777855`
-- `val_r2 = 0.365261`
-- description: compact weather pass with in-season rain, in-season ETo, October ETo, and September Tmax
+- `val_rmse = 0.773658`
+- `val_r2 = 0.372093`
+- description: compact weather pass with in-season rain, in-season ETo, October ETo, September Tmax, break timing, and frost nights
 
 `train.py` prints a final summary like:
 
@@ -101,6 +101,8 @@ The current compact weather baseline trains on these numeric inputs:
 - `weather_inseason_et_short_crop_sum_mm`
 - `weather_oct_et_short_crop_sum_mm`
 - `weather_sep_tmax_mean_c`
+- `weather_break_after_apr25_days`
+- `weather_frost_nights_aug_oct`
 ## Weather Pipeline
 
 `weather.py` builds an enriched v2 parquet in separate steps:
@@ -124,6 +126,13 @@ Current derived v2 covariates:
 - monthly weather for `prev_nov`, `prev_dec`, `jan` to `oct`
 - in-season summaries for `may` to `oct`
 - out-of-season summaries for `prev_nov` to `apr`
+- WA daily-derived timing and stress features:
+  - break timing after `25 Apr`
+  - false-break proxy from weak follow-up rain or post-break dry spell
+  - heat days in `Aug-Nov`
+  - frost nights in `Aug-Oct`
+
+These daily WA features are present in `v2` for experimentation, but they are not part of the default compact baseline yet.
 
 For safe verification on a small subset, `weather.py build-v2 --allow-partial --output-path /tmp/...` can build a sample enriched parquet without overwriting the real full v2 target.
 
