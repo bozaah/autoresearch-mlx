@@ -69,6 +69,9 @@ BREAK_THRESHOLD_MM = 15.0
 POST_BREAK_WINDOW_DAYS = 10
 POST_BREAK_RAIN_THRESHOLD_MM = 10.0
 POST_BREAK_DRY_SPELL_DAYS = 7
+LONG_POST_BREAK_WINDOW_DAYS = 21
+LONG_POST_BREAK_RAIN_THRESHOLD_MM = 25.0
+LONG_POST_BREAK_DRY_SPELL_DAYS = 10
 HEAT_THRESHOLD_C = 32.0
 FROST_THRESHOLD_C = 2.0
 
@@ -236,6 +239,9 @@ def _daily_feature_names() -> tuple[str, ...]:
         "weather_postbreak_10d_rain_mm",
         "weather_postbreak_max_dry_spell_days",
         "weather_false_break_flag",
+        "weather_postbreak_21d_rain_mm",
+        "weather_postbreak_max_dry_spell_21d_days",
+        "weather_false_break_long_flag",
         "weather_heat_days_aug_nov",
         "weather_frost_nights_aug_oct",
     )
@@ -294,7 +300,10 @@ def _compute_daily_wa_features(
             cursor += timedelta(days=1)
 
         if break_found and break_date is not None:
-            post_break_days = [break_date + timedelta(days=offset) for offset in range(BREAK_WINDOW_DAYS, BREAK_WINDOW_DAYS + POST_BREAK_WINDOW_DAYS)]
+            post_break_days = [
+                break_date + timedelta(days=offset)
+                for offset in range(BREAK_WINDOW_DAYS, BREAK_WINDOW_DAYS + POST_BREAK_WINDOW_DAYS)
+            ]
             post_break_rain = []
             for day in post_break_days:
                 row = by_date.get(day)
@@ -305,11 +314,29 @@ def _compute_daily_wa_features(
                 (post_break_10d_rain < POST_BREAK_RAIN_THRESHOLD_MM)
                 or (post_break_max_dry_spell >= POST_BREAK_DRY_SPELL_DAYS)
             )
+
+            long_post_break_days = [
+                break_date + timedelta(days=offset)
+                for offset in range(BREAK_WINDOW_DAYS, BREAK_WINDOW_DAYS + LONG_POST_BREAK_WINDOW_DAYS)
+            ]
+            long_post_break_rain = []
+            for day in long_post_break_days:
+                row = by_date.get(day)
+                long_post_break_rain.append(float(row["daily_rain"]) if row and np.isfinite(row["daily_rain"]) else 0.0)
+            post_break_21d_rain = float(sum(long_post_break_rain))
+            post_break_max_dry_spell_21d = _max_zero_rain_streak(long_post_break_rain)
+            false_break_long = float(
+                (post_break_21d_rain < LONG_POST_BREAK_RAIN_THRESHOLD_MM)
+                or (post_break_max_dry_spell_21d >= LONG_POST_BREAK_DRY_SPELL_DAYS)
+            )
             break_after_apr25_days = float((break_date - break_start).days)
         else:
             post_break_10d_rain = 0.0
             post_break_max_dry_spell = float(POST_BREAK_WINDOW_DAYS)
             false_break = 0.0
+            post_break_21d_rain = 0.0
+            post_break_max_dry_spell_21d = float(LONG_POST_BREAK_WINDOW_DAYS)
+            false_break_long = 0.0
             break_after_apr25_days = 999.0
 
         heat_start = date(harvest_year, 8, 1)
@@ -334,6 +361,9 @@ def _compute_daily_wa_features(
             "weather_postbreak_10d_rain_mm": post_break_10d_rain,
             "weather_postbreak_max_dry_spell_days": float(post_break_max_dry_spell),
             "weather_false_break_flag": false_break,
+            "weather_postbreak_21d_rain_mm": post_break_21d_rain,
+            "weather_postbreak_max_dry_spell_21d_days": float(post_break_max_dry_spell_21d),
+            "weather_false_break_long_flag": false_break_long,
             "weather_heat_days_aug_nov": float(heat_days),
             "weather_frost_nights_aug_oct": float(frost_nights),
         }

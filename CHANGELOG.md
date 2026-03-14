@@ -21,3 +21,6 @@
 - Extended `weather.py` and rebuilt `data/wheat_das_2020_2024_v2.parquet` with WA-specific daily-derived weather features for break timing, false break, heat stress, and frost stress.
 - Improved the compact weather baseline to `val_rmse=0.774196` and `val_r2=0.371218` by adding break timing after 25 April; the first false-break flag did not improve on that result.
 - Improved the compact weather baseline to `val_rmse=0.773658` and `val_r2=0.372093` by adding August-October frost nights; the first heat-days feature did not improve on the break-timing baseline.
+- Added a longer-horizon false-break variant to `weather.py` and rebuilt `v2`, but it did not improve on the kept break-plus-frost baseline.
+- Added `scikit-learn` and extended `train.py` to support multiple model families: regularized linear, compact MLX MLP, and histogram gradient boosting.
+- Improved the locked WA-aware baseline to `val_rmse=0.736022` and `val_r2=0.431698` by switching the default model family to histogram gradient boosting; the compact MLP remained a clear discard on the same feature set.

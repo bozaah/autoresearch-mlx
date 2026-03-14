@@ -10,3 +10,6 @@ working-v2-break-date	0.774196	0.371218	keep	add break timing after 25 apr to th
 working-v2-break-date-plus-false-break	0.776649	0.367228	discard	add false break flag on top of break timing baseline
 working-v2-break-date-plus-heat	0.784132	0.354975	discard	add aug-nov heat days on top of break timing baseline
 working-v2-break-date-plus-frost	0.773658	0.372093	keep	add aug-oct frost nights on top of break timing baseline
+working-v2-break-date-plus-frost-plus-long-false-break	0.781539	0.359234	discard	add longer-horizon false break flag on top of break-plus-frost baseline
+working-v2-hist-gbdt	0.736022	0.431698	keep	first histogram gradient boosting baseline on the locked WA-aware compact feature set
+working-v2-mlp	2.041121	-3.370540	discard	compact mlp on the locked WA-aware compact feature set

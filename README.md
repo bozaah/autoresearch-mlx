@@ -1,8 +1,8 @@
 # autoresearch-mlx
 
-Apple Silicon (MLX) workflow for fixed-budget wheat yield prediction experiments.
+Apple Silicon workflow for fixed-budget wheat yield prediction experiments.
 
-The repo now trains supervised regression models on row-level paddock-year data. The current baseline uses a simple linear model and evaluates on a strict future-year holdout: train on 2020-2023, validate on 2024.
+The repo now trains supervised regression models on row-level paddock-year data. The current baseline uses histogram gradient boosting and evaluates on a strict future-year holdout: train on 2020-2023, validate on 2024.
 
 ## Quick start
 
@@ -65,9 +65,9 @@ Current v1 assumptions and checks:
 
 Current baseline from this repo state:
 
-- `val_rmse = 0.773658`
-- `val_r2 = 0.372093`
-- description: compact weather pass with in-season rain, in-season ETo, October ETo, September Tmax, break timing, and frost nights
+- `val_rmse = 0.736022`
+- `val_r2 = 0.431698`
+- description: histogram gradient boosting on the locked compact WA-aware weather feature set
 
 `train.py` prints a final summary like:
 
@@ -103,6 +103,12 @@ The current compact weather baseline trains on these numeric inputs:
 - `weather_sep_tmax_mean_c`
 - `weather_break_after_apr25_days`
 - `weather_frost_nights_aug_oct`
+
+`train.py` supports three model families via `MODEL_FAMILY`:
+
+- `hist_gbdt`: current default and best verified baseline
+- `linear`: regularized linear control
+- `mlp`: compact MLX neural baseline for comparison only
 ## Weather Pipeline
 
 `weather.py` builds an enriched v2 parquet in separate steps:
