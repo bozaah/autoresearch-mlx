@@ -24,3 +24,7 @@
 - Added a longer-horizon false-break variant to `weather.py` and rebuilt `v2`, but it did not improve on the kept break-plus-frost baseline.
 - Added `scikit-learn` and extended `train.py` to support multiple model families: regularized linear, compact MLX MLP, and histogram gradient boosting.
 - Improved the locked WA-aware baseline to `val_rmse=0.736022` and `val_r2=0.431698` by switching the default model family to histogram gradient boosting; the compact MLP remained a clear discard on the same feature set.
+- Added a conservative random-forest comparison path to `train.py`, but its first verified run (`val_rmse=0.865910`, `val_r2=0.213419`) was clearly worse than the histogram gradient boosting baseline.
+- Ran a focused histogram gradient boosting tuning round over depth, leaf size, learning rate, and l2 regularization, but none of the tested variants improved on the default `max_depth=3`, `min_samples_leaf=64`, `learning_rate=0.05`, `l2=0.0` baseline.
+- Added `max_leaf_nodes` as an explicit histogram gradient boosting knob and verified that it had no effect under `max_depth=3`, indicating the current depth cap is the binding tree-shape constraint.
+- Added a plain scikit-learn gradient boosting comparison path to `train.py`; it was reasonably competitive (`val_rmse=0.741274`, `val_r2=0.423558`) but still worse than `hist_gbdt` and far slower to train on the locked WA-aware feature set.

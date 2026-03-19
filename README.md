@@ -107,6 +107,8 @@ The current compact weather baseline trains on these numeric inputs:
 `train.py` supports three model families via `MODEL_FAMILY`:
 
 - `hist_gbdt`: current default and best verified baseline
+- `sk_gbdt`: plain scikit-learn gradient boosting comparison family
+- `random_forest`: conservative bagged-tree comparison family
 - `linear`: regularized linear control
 - `mlp`: compact MLX neural baseline for comparison only
 ## Weather Pipeline

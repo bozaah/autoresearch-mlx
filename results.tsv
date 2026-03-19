@@ -13,3 +13,15 @@ working-v2-break-date-plus-frost	0.773658	0.372093	keep	add aug-oct frost nights
 working-v2-break-date-plus-frost-plus-long-false-break	0.781539	0.359234	discard	add longer-horizon false break flag on top of break-plus-frost baseline
 working-v2-hist-gbdt	0.736022	0.431698	keep	first histogram gradient boosting baseline on the locked WA-aware compact feature set
 working-v2-mlp	2.041121	-3.370540	discard	compact mlp on the locked WA-aware compact feature set
+working-v2-random-forest	0.865910	0.213419	discard	conservative random forest comparison on the locked WA-aware compact feature set
+working-v2-hist-gbdt-depth4-lr003-leaf64	0.744910	0.417889	discard	deeper slower histogram gradient boosting variant with learning rate 0.03 and leaf size 64
+working-v2-hist-gbdt-depth4-lr003-leaf32	0.744752	0.418136	discard	deeper histogram gradient boosting variant with learning rate 0.03 and smaller leaf size
+working-v2-hist-gbdt-depth3-lr005-leaf32	0.736537	0.430902	discard	shallower histogram gradient boosting variant with smaller leaf size
+working-v2-hist-gbdt-depth3-lr003-leaf64-l2-01	0.746820	0.414901	discard	histogram gradient boosting variant with lower learning rate and l2 regularization
+working-v2-hist-gbdt-depth4-lr005-leaf64-l2-01	0.749321	0.410976	discard	deeper histogram gradient boosting variant with l2 regularization
+working-v2-hist-gbdt-depth3-leafnodes15	0.736022	0.431698	discard	max leaf nodes 15 had no effect because max depth 3 remained binding
+working-v2-hist-gbdt-depth3-leafnodes23	0.736022	0.431698	discard	max leaf nodes 23 had no effect because max depth 3 remained binding
+working-v2-hist-gbdt-depth3-leafnodes31	0.736022	0.431698	discard	max leaf nodes 31 matched the current default result
+working-v2-hist-gbdt-depth3-leafnodes47	0.736022	0.431698	discard	max leaf nodes 47 had no effect because max depth 3 remained binding
+working-v2-hist-gbdt-depth3-leafnodes63	0.736022	0.431698	discard	max leaf nodes 63 had no effect because max depth 3 remained binding
+working-v2-sk-gbdt	0.741274	0.423558	discard	plain scikit-learn gradient boosting comparison on the locked WA-aware compact feature set

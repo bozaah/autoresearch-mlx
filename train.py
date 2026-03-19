@@ -17,7 +17,7 @@ import mlx.nn as nn
 import mlx.optimizers as optim
 import numpy as np
 from mlx.utils import tree_flatten
-from sklearn.ensemble import HistGradientBoostingRegressor
+from sklearn.ensemble import GradientBoostingRegressor, HistGradientBoostingRegressor, RandomForestRegressor
 
 from prepare import TIME_BUDGET, compute_regression_metrics, inverse_transform_targets, load_prepared_dataset
 
@@ -31,10 +31,20 @@ MLP_HIDDEN_DIMS = tuple(
     int(part.strip()) for part in os.environ.get("MLP_HIDDEN_DIMS", "64,32").split(",") if part.strip()
 )
 GBDT_MAX_DEPTH = int(os.environ.get("GBDT_MAX_DEPTH", "3"))
+GBDT_MAX_LEAF_NODES = int(os.environ.get("GBDT_MAX_LEAF_NODES", "31"))
 GBDT_LEARNING_RATE = float(os.environ.get("GBDT_LEARNING_RATE", "0.05"))
 GBDT_MAX_ITER = int(os.environ.get("GBDT_MAX_ITER", "300"))
 GBDT_MIN_SAMPLES_LEAF = int(os.environ.get("GBDT_MIN_SAMPLES_LEAF", "64"))
 GBDT_L2 = float(os.environ.get("GBDT_L2", "0.0"))
+RF_N_ESTIMATORS = int(os.environ.get("RF_N_ESTIMATORS", "300"))
+RF_MAX_DEPTH = int(os.environ.get("RF_MAX_DEPTH", "12"))
+RF_MIN_SAMPLES_LEAF = int(os.environ.get("RF_MIN_SAMPLES_LEAF", "32"))
+RF_MAX_FEATURES = os.environ.get("RF_MAX_FEATURES", "sqrt").strip().lower()
+SKGB_N_ESTIMATORS = int(os.environ.get("SKGB_N_ESTIMATORS", "300"))
+SKGB_LEARNING_RATE = float(os.environ.get("SKGB_LEARNING_RATE", "0.05"))
+SKGB_MAX_DEPTH = int(os.environ.get("SKGB_MAX_DEPTH", "3"))
+SKGB_MIN_SAMPLES_LEAF = int(os.environ.get("SKGB_MIN_SAMPLES_LEAF", "64"))
+SKGB_SUBSAMPLE = float(os.environ.get("SKGB_SUBSAMPLE", "1.0"))
 
 
 class YieldMLP(nn.Module):
@@ -216,6 +226,7 @@ def _train_hist_gbdt(prepared: dict[str, object]) -> dict[str, float | int]:
     print(
         "GBDT config: "
         f"max_iter={GBDT_MAX_ITER}, max_depth={GBDT_MAX_DEPTH}, "
+        f"max_leaf_nodes={GBDT_MAX_LEAF_NODES}, "
         f"learning_rate={GBDT_LEARNING_RATE}, min_samples_leaf={GBDT_MIN_SAMPLES_LEAF}, l2={GBDT_L2}"
     )
 
@@ -225,6 +236,7 @@ def _train_hist_gbdt(prepared: dict[str, object]) -> dict[str, float | int]:
         learning_rate=GBDT_LEARNING_RATE,
         max_iter=GBDT_MAX_ITER,
         max_depth=GBDT_MAX_DEPTH,
+        max_leaf_nodes=GBDT_MAX_LEAF_NODES,
         min_samples_leaf=GBDT_MIN_SAMPLES_LEAF,
         l2_regularization=GBDT_L2,
         early_stopping=False,
@@ -256,6 +268,124 @@ def _train_hist_gbdt(prepared: dict[str, object]) -> dict[str, float | int]:
     }
 
 
+def _parse_rf_max_features() -> str | float | int | None:
+    if RF_MAX_FEATURES in {"auto", "sqrt", "log2"}:
+        return RF_MAX_FEATURES
+    if RF_MAX_FEATURES in {"none", "all"}:
+        return None
+    try:
+        if "." in RF_MAX_FEATURES:
+            return float(RF_MAX_FEATURES)
+        return int(RF_MAX_FEATURES)
+    except ValueError as exc:
+        raise ValueError(f"Unsupported RF_MAX_FEATURES value: {RF_MAX_FEATURES}") from exc
+
+
+def _train_random_forest(prepared: dict[str, object]) -> dict[str, float | int]:
+    metadata = prepared["metadata"]
+    x_train = np.asarray(prepared["X_train"], dtype=np.float32)
+    x_val = np.asarray(prepared["X_val"], dtype=np.float32)
+    y_train = _restore_train_targets(prepared, metadata)
+    y_val = np.asarray(prepared["y_val"], dtype=np.float32)
+    if x_train.shape[0] == 0 or x_val.shape[0] == 0:
+        raise ValueError("Prepared dataset contains an empty train or validation split.")
+
+    _print_dataset_header(metadata)
+    print(
+        "RF config: "
+        f"n_estimators={RF_N_ESTIMATORS}, max_depth={RF_MAX_DEPTH}, "
+        f"min_samples_leaf={RF_MIN_SAMPLES_LEAF}, max_features={RF_MAX_FEATURES}"
+    )
+
+    t0 = time.time()
+    model = RandomForestRegressor(
+        n_estimators=RF_N_ESTIMATORS,
+        max_depth=RF_MAX_DEPTH,
+        min_samples_leaf=RF_MIN_SAMPLES_LEAF,
+        max_features=_parse_rf_max_features(),
+        bootstrap=True,
+        n_jobs=-1,
+        random_state=SEED,
+    )
+    model.fit(x_train, y_train)
+    total_training_time = time.time() - t0
+    print(f"Training completed in {total_training_time:.1f}s")
+    print("Starting validation...")
+    pred_raw = model.predict(x_val).astype(np.float32, copy=False)
+    val_rmse, val_r2 = compute_regression_metrics(pred_raw, y_val)
+    if not np.isfinite(val_rmse) or not np.isfinite(val_r2):
+        raise ValueError(f"Validation metrics are non-finite: rmse={val_rmse}, r2={val_r2}")
+    num_params = 0
+    for estimator in getattr(model, "estimators_", []):
+        tree = getattr(estimator, "tree_", None)
+        if tree is not None:
+            num_params += int(getattr(tree, "node_count", 0))
+        else:
+            num_params += 1
+    return {
+        "val_rmse": float(val_rmse),
+        "val_r2": float(val_r2),
+        "training_seconds": float(total_training_time),
+        "peak_vram_mb": 0.0,
+        "num_steps": int(len(getattr(model, "estimators_", []))),
+        "num_params": num_params,
+    }
+
+
+def _train_sklearn_gbdt(prepared: dict[str, object]) -> dict[str, float | int]:
+    metadata = prepared["metadata"]
+    x_train = np.asarray(prepared["X_train"], dtype=np.float32)
+    x_val = np.asarray(prepared["X_val"], dtype=np.float32)
+    y_train = _restore_train_targets(prepared, metadata)
+    y_val = np.asarray(prepared["y_val"], dtype=np.float32)
+    if x_train.shape[0] == 0 or x_val.shape[0] == 0:
+        raise ValueError("Prepared dataset contains an empty train or validation split.")
+
+    _print_dataset_header(metadata)
+    print(
+        "SKGB config: "
+        f"n_estimators={SKGB_N_ESTIMATORS}, max_depth={SKGB_MAX_DEPTH}, "
+        f"learning_rate={SKGB_LEARNING_RATE}, min_samples_leaf={SKGB_MIN_SAMPLES_LEAF}, "
+        f"subsample={SKGB_SUBSAMPLE}"
+    )
+
+    t0 = time.time()
+    model = GradientBoostingRegressor(
+        loss="squared_error",
+        n_estimators=SKGB_N_ESTIMATORS,
+        learning_rate=SKGB_LEARNING_RATE,
+        max_depth=SKGB_MAX_DEPTH,
+        min_samples_leaf=SKGB_MIN_SAMPLES_LEAF,
+        subsample=SKGB_SUBSAMPLE,
+        random_state=SEED,
+    )
+    model.fit(x_train, y_train)
+    total_training_time = time.time() - t0
+    print(f"Training completed in {total_training_time:.1f}s")
+    print("Starting validation...")
+    pred_raw = model.predict(x_val).astype(np.float32, copy=False)
+    val_rmse, val_r2 = compute_regression_metrics(pred_raw, y_val)
+    if not np.isfinite(val_rmse) or not np.isfinite(val_r2):
+        raise ValueError(f"Validation metrics are non-finite: rmse={val_rmse}, r2={val_r2}")
+    num_params = 0
+    for estimator_row in getattr(model, "estimators_", []):
+        estimators = np.atleast_1d(estimator_row)
+        for estimator in estimators:
+            tree = getattr(estimator, "tree_", None)
+            if tree is not None:
+                num_params += int(getattr(tree, "node_count", 0))
+            else:
+                num_params += 1
+    return {
+        "val_rmse": float(val_rmse),
+        "val_r2": float(val_r2),
+        "training_seconds": float(total_training_time),
+        "peak_vram_mb": 0.0,
+        "num_steps": int(getattr(model, "n_estimators_", SKGB_N_ESTIMATORS)),
+        "num_params": num_params,
+    }
+
+
 def main() -> None:
     t_start = time.time()
     mx.random.seed(SEED)
@@ -266,6 +396,10 @@ def main() -> None:
         summary = _train_mlx_model(prepared)
     elif MODEL_FAMILY == "hist_gbdt":
         summary = _train_hist_gbdt(prepared)
+    elif MODEL_FAMILY == "sk_gbdt":
+        summary = _train_sklearn_gbdt(prepared)
+    elif MODEL_FAMILY == "random_forest":
+        summary = _train_random_forest(prepared)
     else:
         raise ValueError(f"Unsupported MODEL_FAMILY: {MODEL_FAMILY}")
 
